@@ -6,6 +6,8 @@
  * name, an address, a subject line), so log the kind, never the message.
  */
 
+export { RepeatGuard, type Call, type GuardOptions, type Verdict } from "./guard.ts"
+
 export type FailureKind =
   | "not_connected"
   | "login"
