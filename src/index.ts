@@ -172,10 +172,39 @@ const GRAPH_THROTTLED = /\(#(?:4|17|341)\)/
 // Google's and YouTube's daily limits: retrying soon only fails again.
 const DAILY_QUOTA =
   /daily ?limit ?exceeded|quotaexceeded|quota exceeded|exceeded your quota|uploadlimitexceeded/
-const LOGIN =
-  /invalid_grant|token (?:has been )?(?:expired|revoked)|expired token|unauthenticated|unauthori[sz]ed|re-?authenticate|reconnect/
-const BARE_401 = new RegExp(bare("401"))
-const SCOPE = /insufficient[a-z ]*scope|missing_scope|required scope|insufficientpermissions/
+// Signs of a dead sign-in that can't mean anything else (see signedOut).
+const LOGIN_DEAD = new RegExp(
+  [
+    bare("401"),
+    "http_401",
+    "invalid[^\\n]?grant",
+    String.raw`(?:token|credentials?|jwt)[_ ]?(?:has |have |was |is )?(?:been )?(?:expired|revoked)`,
+    "expired[_ ]?token",
+    "access (?:was |has been )?revoked",
+  ].join("|"),
+)
+// Also a refused login, but vaguer: enough to ask for a reconnect, not to drop a connection.
+const LOGIN = new RegExp(
+  [
+    LOGIN_DEAD.source,
+    "unauthori[sz]ed",
+    "unauthenticated",
+    // Also said of upload and checkout sessions, so never proof on its own.
+    "(?:session|connection)[_ ]?(?:has |was |is )?(?:been )?(?:expired|revoked)",
+    "invalid[_ ]?token",
+    "invalid_auth",
+    "not_authed",
+    "invalid[_ ]api[_ ]?key",
+    "incorrect api key",
+    "api key (?:not valid|is invalid|expired)",
+    "re-?authenticat",
+    "(?:authentication|login) (?:is )?required",
+    "please (?:reconnect|sign in again|log in again)",
+    String.raw`reconnect (?:your|the|this) (?:\w+ )?(?:account|app|integration)`,
+  ].join("|"),
+)
+const SCOPE =
+  /insufficient[a-z _]*scope|scope_insufficient|scope_mismatch|scope does not match|missing_scope|required scope|insufficientpermissions/
 const NOT_CONNECTED = /not connected|no connected account|no connection found/
 const RATE = new RegExp(`rate[ _-]?limit|${bare("429")}|too many requests|slow down`)
 const TOO_LARGE = new RegExp(
@@ -227,8 +256,9 @@ export function classify(error: unknown): FailureKind {
   if (DAILY_QUOTA.test(low)) return "quota"
   if (RATE.test(low) || GRAPH_THROTTLED.test(low)) return "rate_limit"
   if (TOO_LARGE.test(low)) return "too_large"
+  // Before the argument checks: "authentication is required" is not about an argument.
+  if (LOGIN.test(low)) return "login"
   if (BAD_ARGS.test(low)) return "bad_args"
-  if (LOGIN.test(low) || BARE_401.test(low)) return "login"
   const status = statusOf(error)
   if (status !== null && BY_STATUS[status]) return BY_STATUS[status]
   // A 5xx answer is the app's failure, whatever words its body uses.
@@ -240,6 +270,16 @@ export function classify(error: unknown): FailureKind {
   if (SERVER.test(low)) return "server"
   if (CONNECTION.test(low)) return "connection"
   return "other"
+}
+
+/**
+ * Whether the failure by itself proves the sign-in is dead (a 401, a refused grant, an
+ * expired or revoked token). Use this before marking a connection broken or deleting its
+ * tokens: `login` also covers vaguer refusals that can come from one bad call.
+ */
+export function signedOut(error: unknown): boolean {
+  if (classify(error) !== "login") return false
+  return statusOf(error) === 401 || LOGIN_DEAD.test(messageOf(error).toLowerCase())
 }
 
 /** The kind with what to do about it. */
