@@ -11,6 +11,7 @@ export type FailureKind =
   | "login"
   | "scope"
   | "quota"
+  | "plan"
   | "rate_limit"
   | "too_large"
   | "bad_args"
@@ -54,6 +55,11 @@ export const KINDS: Record<FailureKind, KindInfo> = {
     retry: "tomorrow",
     report: false,
     hint: "The app's daily quota is used up. Retrying today will fail again; say when it resets.",
+  },
+  plan: {
+    retry: "never",
+    report: false,
+    hint: "The app needs a paid plan or more credit for this. Tell the person; reconnecting won't help.",
   },
   rate_limit: {
     retry: "soon",
@@ -169,9 +175,14 @@ const bare = (codes: string) => String.raw`(?<![\w./-])(?:${codes})(?![\w/-]|\.\
 
 // Meta's Graph API throttling codes: (#4) app, (#17) user, (#341) application limit.
 const GRAPH_THROTTLED = /\(#(?:4|17|341)\)/
-// Google's and YouTube's daily limits: retrying soon only fails again.
+// Limits that last the day (Google, YouTube and others): retrying soon only fails again.
 const DAILY_QUOTA =
-  /daily ?limit ?exceeded|quotaexceeded|quota exceeded|exceeded your quota|uploadlimitexceeded/
+  /daily[ _]?(?:\w+[ _]){0,2}(?:limit|quota|cap\b)|quota[ _]?exceeded|exceeded your quota|uploadlimitexceeded/
+// The same words for a limit that lifts in seconds: "quota exceeded … per minute".
+const SHORT_WINDOW = /per[ _]?(?:user[ _]per[ _])?(?:\d+[ _])?(?:second|minute)/
+// The account's money or plan, which no amount of waiting fixes.
+const PLAN =
+  /storage[ _]?quota|insufficient storage|insufficient[_ ](?:quota|credits?)|exceeded your current quota|plan and billing|credit balance is too low|payment required|upgrade your plan|requires? a (?:paid|pro|premium|higher) plan|does not have an active [\w ]{0,20}plan|upgrade[^\n]{0,60}to (?:access|use) this/
 // Signs of a dead sign-in that can't mean anything else (see signedOut).
 const LOGIN_DEAD = new RegExp(
   [
@@ -253,8 +264,11 @@ export function classify(error: unknown): FailureKind {
   const low = messageOf(error).toLowerCase()
   if (NOT_CONNECTED.test(low)) return "not_connected"
   if (SCOPE.test(low)) return "scope"
-  if (DAILY_QUOTA.test(low)) return "quota"
-  if (RATE.test(low) || GRAPH_THROTTLED.test(low)) return "rate_limit"
+  // Before the limits: "insufficient_quota" arrives as a 429 and never lifts by itself.
+  if (PLAN.test(low) || statusOf(error) === 402) return "plan"
+  const daily = DAILY_QUOTA.test(low)
+  if (daily && !SHORT_WINDOW.test(low)) return "quota"
+  if (daily || RATE.test(low) || GRAPH_THROTTLED.test(low)) return "rate_limit"
   if (TOO_LARGE.test(low)) return "too_large"
   // Before the argument checks: "authentication is required" is not about an argument.
   if (LOGIN.test(low)) return "login"
