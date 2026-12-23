@@ -169,6 +169,18 @@ export function statusOf(error: unknown): number | null {
   return null
 }
 
+/** Symbolic codes ("PERMISSION_DENIED", "ECONNRESET"), which messageOf leaves out. */
+function codesOf(error: unknown): string {
+  const codes: string[] = []
+  for (const layer of layers(error)) {
+    for (const key of ["code", "status"]) {
+      const value = field(layer, key)
+      if (typeof value === "string" && /^[A-Za-z][\w.-]{2,60}$/.test(value)) codes.push(value)
+    }
+  }
+  return codes.join(" ")
+}
+
 // A number in the text is a status only when it stands alone: not part of an id, a path,
 // an address or a decimal (/items/401/, msg-404-a, 2.429).
 const bare = (codes: string) => String.raw`(?<![\w./-])(?:${codes})(?![\w/-]|\.\w)`
@@ -200,6 +212,7 @@ const LOGIN = new RegExp(
     LOGIN_DEAD.source,
     "unauthori[sz]ed",
     "unauthenticated",
+    "bad credentials",
     // Also said of upload and checkout sessions, so never proof on its own.
     "(?:session|connection)[_ ]?(?:has |was |is )?(?:been )?(?:expired|revoked)",
     "invalid[_ ]?token",
@@ -209,7 +222,7 @@ const LOGIN = new RegExp(
     "incorrect api key",
     "api key (?:not valid|is invalid|expired)",
     "re-?authenticat",
-    "(?:authentication|login) (?:is )?required",
+    "(?:authentication|authorization|login) (?:is )?required",
     "please (?:reconnect|sign in again|log in again)",
     String.raw`reconnect (?:your|the|this) (?:\w+ )?(?:account|app|integration)`,
   ].join("|"),
@@ -217,30 +230,48 @@ const LOGIN = new RegExp(
 const SCOPE =
   /insufficient[a-z _]*scope|scope_insufficient|scope_mismatch|scope does not match|missing_scope|required scope|insufficientpermissions/
 const NOT_CONNECTED = /not connected|no connected account|no connection found/
-const RATE = new RegExp(`rate[ _-]?limit|${bare("429")}|too many requests|slow down`)
-const TOO_LARGE = new RegExp(
-  `${bare("413")}|payload too large|request entity too large|content too large`,
+const RATE = new RegExp(
+  `rate[ _-]?limit|resource[ _]exhausted|${bare("429")}|too many requests|slow down`,
 )
-const BAD_ARGS =
-  /invalid[ _-]?(?:parameter|argument)|validation errors? for|field required|input should be|missing required|is too long|must be one of/
+const TOO_LARGE = new RegExp(
+  `${bare("413")}|payload too large|entity too large|content too large|(?:file|request|response|message)(?: is)? too large|request_too_large|context_length_exceeded|maximum context length`,
+)
+const BAD_ARGS = new RegExp(
+  [
+    "invalid[ _-]?(?:params?\\b|parameter|argument|type\\b|value\\b|enum)",
+    "-32602",
+    "validation ?(?:errors?|failed)",
+    "zoderror",
+    "field required",
+    "input should be",
+    "extra inputs are not permitted",
+    "must have required property",
+    "missing required",
+    "required (?:parameter|argument|field|property)",
+    String.raw`(?:parameter|argument|field|property|['"\x60][\w.]+['"\x60])[^\n]{0,30}is required`,
+    String.raw`expected \w+, received`,
+    "is too long",
+    "must be one of",
+  ].join("|"),
+)
 // ENOTFOUND is a DNS failure, not a missing item.
 const NOT_FOUND = new RegExp(
-  `${bare("404")}|(?<!\\be)not ?found|does not exist|no such`,
+  `${bare("404")}|(?<!\\be)not[ _]?found|does not exist|no such|unknown tool`,
 )
 const BAD_REQUEST = new RegExp(
   `${bare("400|422")}|bad request|malformed|unable to parse|not supported`,
 )
 const FORBIDDEN = new RegExp(
-  `${bare("403")}|forbidden|permission denied|access denied|not allowed`,
+  `${bare("403")}|forbidden|permission[ _]denied|access[ _]denied|not allowed`,
 )
-const TIMEOUT = /timed? ?out|timeout|deadline exceeded/
+const TIMEOUT = /timed? ?out|timeout|deadline[ _]exceeded|(?:request|operation)(?: was)? aborted|aborted a request/
 // A 5xx number needs something that marks it as a status ("503: …", "HTTP 503",
 // "status code 502"): on its own it is as likely a count ("at most 500 characters").
 const SERVER = new RegExp(
-  String.raw`^\W*5\d\d\b|(?:status(?: code)?|http(?:\/[\d.]+)?|error(?: code)?|code|returned|replied|responded(?: with)?|failed(?: with)?)\W{0,4}5\d\d\b|internal (?:server )?error|server error|service unavailable|bad gateway`,
+  String.raw`^\W*5\d\d\b|(?:status(?: code)?|http(?:\/[\d.]+)?|error(?: code)?|code|api|returned|replied|responded(?: with)?|failed(?: with)?)\W{0,4}5\d\d\b|internal[ _](?:server[ _])?error|server[ _]error|service[ _]unavailable|temporarily unavailable|^unavailable\b|overloaded|bad gateway`,
 )
 const CONNECTION =
-  /connection (?:error|lost|reset|refused)|econnreset|econnrefused|enotfound|fetch failed|socket hang up|network error/
+  /connection (?:error|lost|reset|refused|closed)|econnreset|econnrefused|econnaborted|enotfound|eai_again|epipe|ehostunreach|enetunreach|fetch failed|socket (?:hang up|disconnected|closed)|disconnect\/reset|other side closed|could not resolve host|could not connect|network ?error/
 
 const BY_STATUS: Record<number, FailureKind> = {
   401: "login",
@@ -261,7 +292,7 @@ export function classify(error: unknown): FailureKind {
   if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
     return "timeout"
   }
-  const low = messageOf(error).toLowerCase()
+  const low = `${messageOf(error)} ${codesOf(error)}`.toLowerCase().trim()
   if (NOT_CONNECTED.test(low)) return "not_connected"
   if (SCOPE.test(low)) return "scope"
   // Before the limits: "insufficient_quota" arrives as a 429 and never lifts by itself.
@@ -281,7 +312,7 @@ export function classify(error: unknown): FailureKind {
   if (FORBIDDEN.test(low)) return "forbidden"
   if (BAD_REQUEST.test(low) || status === 400) return "bad_request"
   if (TIMEOUT.test(low)) return "timeout"
-  if (SERVER.test(low)) return "server"
+  if (SERVER.test(low) || /\bunavailable\b/i.test(codesOf(error))) return "server"
   if (CONNECTION.test(low)) return "connection"
   return "other"
 }
