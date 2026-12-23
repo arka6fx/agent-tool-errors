@@ -130,17 +130,42 @@ export function messageOf(error: unknown): string {
   return String(error)
 }
 
-/** An HTTP status carried on the error (`status` or `statusCode`), when there is one. */
+/** A property of an object, or undefined for anything else. */
+function field(value: unknown, key: string): unknown {
+  return value && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined
+}
+
+/** The error, then the places HTTP libraries tuck the response and the upstream error. */
+function layers(error: unknown): unknown[] {
+  return [error, ...["response", "error", "cause", "$metadata"].map((key) => field(error, key))]
+}
+
+const isStatus = (value: unknown, from: number): value is number =>
+  typeof value === "number" && Number.isInteger(value) && value >= from && value <= 599
+
+/**
+ * The HTTP status carried on the error, when there is one: `status`, `statusCode`,
+ * `httpStatus` or `httpStatusCode`, on the error or under `response`, `error`, `cause` or
+ * `$metadata`. A numeric `code` counts only in Google's error shape (beside a `status`
+ * name or an `errors` list), because other APIs number their own errors in the same range.
+ */
 export function statusOf(error: unknown): number | null {
-  if (error && typeof error === "object") {
-    const record = error as Record<string, unknown>
-    for (const key of ["status", "statusCode"]) {
-      const value = record[key]
-      if (typeof value === "number" && value >= 100 && value <= 599) return value
+  for (const layer of layers(error)) {
+    for (const key of ["status", "statusCode", "httpStatus", "httpStatusCode"]) {
+      const value = field(layer, key)
+      if (isStatus(value, 100)) return value
     }
+    const code = field(layer, "code")
+    const googleShape =
+      typeof field(layer, "status") === "string" || Array.isArray(field(layer, "errors"))
+    if (googleShape && isStatus(code, 400)) return code
   }
   return null
 }
+
+// A number in the text is a status only when it stands alone: not part of an id, a path,
+// an address or a decimal (/items/401/, msg-404-a, 2.429).
+const bare = (codes: string) => String.raw`(?<![\w./-])(?:${codes})(?![\w/-]|\.\w)`
 
 // Meta's Graph API throttling codes: (#4) app, (#17) user, (#341) application limit.
 const GRAPH_THROTTLED = /\(#(?:4|17|341)\)/
@@ -148,18 +173,32 @@ const GRAPH_THROTTLED = /\(#(?:4|17|341)\)/
 const DAILY_QUOTA =
   /daily ?limit ?exceeded|quotaexceeded|quota exceeded|exceeded your quota|uploadlimitexceeded/
 const LOGIN =
-  /invalid_grant|token (?:has been )?(?:expired|revoked)|expired token|unauthenticated|\b401\b|unauthori[sz]ed|re-?authenticate|reconnect/
+  /invalid_grant|token (?:has been )?(?:expired|revoked)|expired token|unauthenticated|unauthori[sz]ed|re-?authenticate|reconnect/
+const BARE_401 = new RegExp(bare("401"))
 const SCOPE = /insufficient[a-z ]*scope|missing_scope|required scope|insufficientpermissions/
 const NOT_CONNECTED = /not connected|no connected account|no connection found/
-const RATE = /rate[ _-]?limit|\b429\b|too many requests|slow down/
-const TOO_LARGE = /\b413\b|payload too large|request entity too large|content too large/
+const RATE = new RegExp(`rate[ _-]?limit|${bare("429")}|too many requests|slow down`)
+const TOO_LARGE = new RegExp(
+  `${bare("413")}|payload too large|request entity too large|content too large`,
+)
 const BAD_ARGS =
   /invalid[ _-]?(?:parameter|argument)|validation errors? for|field required|input should be|missing required|is too long|must be one of/
-const NOT_FOUND = /\b404\b|not found|notfound|does not exist|no such/
-const BAD_REQUEST = /\b(?:400|422)\b|bad request|malformed|unable to parse|not supported/
-const FORBIDDEN = /\b403\b|forbidden|permission denied|access denied|not allowed/
+// ENOTFOUND is a DNS failure, not a missing item.
+const NOT_FOUND = new RegExp(
+  `${bare("404")}|(?<!\\be)not ?found|does not exist|no such`,
+)
+const BAD_REQUEST = new RegExp(
+  `${bare("400|422")}|bad request|malformed|unable to parse|not supported`,
+)
+const FORBIDDEN = new RegExp(
+  `${bare("403")}|forbidden|permission denied|access denied|not allowed`,
+)
 const TIMEOUT = /timed? ?out|timeout|deadline exceeded/
-const SERVER = /\b5\d\d\b|internal (?:server )?error|server error|service unavailable|bad gateway/
+// A 5xx number needs something that marks it as a status ("503: …", "HTTP 503",
+// "status code 502"): on its own it is as likely a count ("at most 500 characters").
+const SERVER = new RegExp(
+  String.raw`^\W*5\d\d\b|(?:status(?: code)?|http(?:\/[\d.]+)?|error(?: code)?|code|returned|replied|responded(?: with)?|failed(?: with)?)\W{0,4}5\d\d\b|internal (?:server )?error|server error|service unavailable|bad gateway`,
+)
 const CONNECTION =
   /connection (?:error|lost|reset|refused)|econnreset|econnrefused|enotfound|fetch failed|socket hang up|network error/
 
@@ -189,14 +228,16 @@ export function classify(error: unknown): FailureKind {
   if (RATE.test(low) || GRAPH_THROTTLED.test(low)) return "rate_limit"
   if (TOO_LARGE.test(low)) return "too_large"
   if (BAD_ARGS.test(low)) return "bad_args"
-  if (LOGIN.test(low)) return "login"
+  if (LOGIN.test(low) || BARE_401.test(low)) return "login"
   const status = statusOf(error)
   if (status !== null && BY_STATUS[status]) return BY_STATUS[status]
+  // A 5xx answer is the app's failure, whatever words its body uses.
+  if (status !== null && status >= 500) return TIMEOUT.test(low) ? "timeout" : "server"
   if (NOT_FOUND.test(low)) return "not_found"
   if (FORBIDDEN.test(low)) return "forbidden"
   if (BAD_REQUEST.test(low) || status === 400) return "bad_request"
   if (TIMEOUT.test(low)) return "timeout"
-  if (SERVER.test(low) || (status !== null && status >= 500)) return "server"
+  if (SERVER.test(low)) return "server"
   if (CONNECTION.test(low)) return "connection"
   return "other"
 }
