@@ -392,15 +392,65 @@ export function signedOut(error: unknown): boolean {
   return statusOf(error) === 401 || LOGIN_DEAD.test(messageOf(error).toLowerCase())
 }
 
-/** The kind with what to do about it. */
-export function explain(error: unknown): KindInfo & { kind: FailureKind } {
-  const kind = classify(error)
-  return { kind, ...KINDS[kind] }
+export type CallOptions = {
+  /** The call changes something (sends, creates, deletes, pays). Default false: a read. */
+  write?: boolean
 }
 
-/** Whether retrying soon can help. */
-export function retryable(error: unknown): boolean {
-  return KINDS[classify(error)].retry === "soon"
+/**
+ * Whether a failed call may still have happened: no answer (a timeout, a dropped
+ * connection) or the app failing part way (a 5xx). Check before repeating a write.
+ */
+export function mayHaveRun(error: unknown): boolean {
+  const kind = classify(error)
+  return kind === "timeout" || kind === "server" || kind === "connection"
+}
+
+const UNKNOWN_WRITE =
+  "It's unknown whether this went through. Don't run it again: check with a read first, then tell the person what you found."
+
+/**
+ * The kind with what to do about it. Say `{ write: true }` for a call that changes
+ * something: when it may have run, the answer is to check, never to retry.
+ */
+export function explain(error: unknown, options: CallOptions = {}): KindInfo & { kind: FailureKind } {
+  const kind = classify(error)
+  const info = { kind, ...KINDS[kind] }
+  if (!options.write || info.retry !== "soon") return info
+  if (mayHaveRun(error)) return { ...info, retry: "never", hint: UNKNOWN_WRITE }
+  // A rate limit is only known to be refused before running when the answer was a 429.
+  return statusOf(error) === 429 ? info : { ...info, retry: "never", hint: UNKNOWN_WRITE }
+}
+
+/** Whether retrying the same call soon can help, and is safe. */
+export function retryable(error: unknown, options: CallOptions = {}): boolean {
+  return explain(error, options).retry === "soon"
+}
+
+export type RetryOptions = CallOptions & {
+  /** How many tries have failed so far. Default 1. */
+  attempt?: number
+  /** Tries in all, the first included. Default 3. */
+  maxAttempts?: number
+  /** The longest you will wait, in ms. Default 20 000. */
+  maxWaitMs?: number
+  /** For tests. */
+  random?: () => number
+}
+
+/**
+ * How long to wait before trying the same call again, in ms, or null when you shouldn't:
+ * the failure won't pass by itself, a write may have run, the tries are used up, or the
+ * app asks for longer than `maxWaitMs` (coming back early only fails again). Uses the
+ * app's own wait when it names one, else exponential backoff from 1s with jitter.
+ */
+export function retryDelay(error: unknown, options: RetryOptions = {}): number | null {
+  const { attempt = 1, maxAttempts = 3, maxWaitMs = 20_000, random = Math.random } = options
+  if (attempt >= maxAttempts || !retryable(error, options)) return null
+  const asked = retryAfterMs(error)
+  if (asked !== null) return asked <= maxWaitMs ? asked : null
+  const backoff = 1000 * 2 ** Math.max(0, attempt - 1)
+  return Math.round(Math.min(backoff * (0.75 + 0.5 * random()), maxWaitMs))
 }
 
 /** Fields that are safe to log: the kind and status, never the error's text. */
