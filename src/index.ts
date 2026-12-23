@@ -181,6 +181,69 @@ function codesOf(error: unknown): string {
   return codes.join(" ")
 }
 
+/** A header's value, from a `Headers` or a plain object with any casing. */
+function header(headers: unknown, name: string): string | null {
+  if (!headers || typeof headers !== "object") return null
+  if (headers instanceof Headers) return headers.get(name)
+  const key = Object.keys(headers).find((k) => k.toLowerCase() === name)
+  const value = key === undefined ? undefined : field(headers, key)
+  return typeof value === "string" || typeof value === "number" ? String(value) : null
+}
+
+/** A wait given as seconds or as an HTTP date, in ms; null when it is neither. */
+function waitMs(value: unknown, now: number): number | null {
+  if (typeof value === "number") return Number.isFinite(value) && value >= 0 ? value * 1000 : null
+  if (typeof value !== "string" || !value.trim()) return null
+  const seconds = Number(value)
+  if (Number.isFinite(seconds)) return seconds >= 0 ? seconds * 1000 : null
+  // Date.parse reads all sorts of things; only an HTTP date names its zone.
+  const at = /GMT$/i.test(value.trim()) ? Date.parse(value) : NaN
+  return Number.isNaN(at) ? null : Math.max(0, at - now)
+}
+
+const WAIT_IN_TEXT =
+  /(?:retry[ _-]?after|(?:try|retry) again in)[\s:=]{0,4}(\d+(?:\.\d+)?)(?![\d.])\s*(ms\b|milliseconds?|s\b|sec|seconds?|m\b|min|minutes?|h\b|hours?)?/i
+
+/**
+ * How long the app asked you to wait, in ms, or null when it didn't say. Reads the
+ * `Retry-After` header (seconds or a date), `retryAfter` / `retry_after` (seconds),
+ * `retryAfterMs`, an exhausted `x-ratelimit-reset`, and "retry after 7 seconds" in the text.
+ */
+export function retryAfterMs(error: unknown, now: number = Date.now()): number | null {
+  const places = [...layers(error), field(error, "data"), field(error, "parameters")]
+  for (const place of places) {
+    const headers = field(place, "headers")
+    const ms = field(place, "retryAfterMs") ?? header(headers, "retry-after-ms")
+    if (ms !== null && ms !== "" && Number(ms) >= 0) return Number(ms)
+    const asked = waitMs(
+      field(place, "retryAfter") ?? field(place, "retry_after") ?? header(headers, "retry-after"),
+      now,
+    )
+    if (asked !== null) return asked
+    if (header(headers, "x-ratelimit-remaining") === "0") {
+      const reset = Number(header(headers, "x-ratelimit-reset") ?? NaN)
+      if (Number.isFinite(reset)) return Math.max(0, reset * 1000 - now)
+    }
+  }
+  const said = WAIT_IN_TEXT.exec(messageOf(error))
+  if (!said) return null
+  const unit = (said[2] ?? "s").toLowerCase()
+  const scale = unit === "ms" || unit.startsWith("mil") ? 1 : unit.startsWith("h") ? 3_600_000 : unit.startsWith("m") ? 60_000 : 1000
+  return Math.round(Number(said[1]) * scale)
+}
+
+/** An HTTP 403 or 429 whose headers say the allowance is spent (GitHub and others). */
+function throttled(error: unknown): boolean {
+  const status = statusOf(error)
+  if (status !== 403 && status !== 429) return false
+  return layers(error).some((place) => {
+    const headers = field(place, "headers")
+    return (
+      header(headers, "x-ratelimit-remaining") === "0" || header(headers, "retry-after") !== null
+    )
+  })
+}
+
 // A number in the text is a status only when it stands alone: not part of an id, a path,
 // an address or a decimal (/items/401/, msg-404-a, 2.429).
 const bare = (codes: string) => String.raw`(?<![\w./-])(?:${codes})(?![\w/-]|\.\w)`
@@ -299,7 +362,9 @@ export function classify(error: unknown): FailureKind {
   if (PLAN.test(low) || statusOf(error) === 402) return "plan"
   const daily = DAILY_QUOTA.test(low)
   if (daily && !SHORT_WINDOW.test(low)) return "quota"
-  if (daily || RATE.test(low) || GRAPH_THROTTLED.test(low)) return "rate_limit"
+  if (daily || RATE.test(low) || GRAPH_THROTTLED.test(low) || throttled(error)) {
+    return "rate_limit"
+  }
   if (TOO_LARGE.test(low)) return "too_large"
   // Before the argument checks: "authentication is required" is not about an argument.
   if (LOGIN.test(low)) return "login"
