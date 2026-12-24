@@ -94,10 +94,45 @@ Checks run from the most specific to the most general: "403 insufficient scope" 
 
 The `soon` in this table is for reads. With `{ write: true }`, `timeout`, `server` and `connection` become `never` with a hint to check first, and a rate limit is retried only when the answer was a 429.
 
+## Who has to act
+
+`explain()` also returns a `cause`:
+
+| Cause | Kinds | What has to happen |
+| --- | --- | --- |
+| `user` | `not_connected`, `login`, `scope`, `plan`, `forbidden` | The person connects, pays or allows |
+| `agent` | `bad_args`, `bad_request`, `not_found`, `too_large` | The model changes its call |
+| `environment` | `quota`, `rate_limit`, `timeout`, `server`, `connection`, `other` | An outage, a limit or the network |
+
+For an `agent` cause there is also a `type`, otherwise it is `null`:
+
+- `wrong_tool`: the error says the tool is unknown or not found.
+- `wrong_argument`: every other agent failure.
+- `partly_done`, `unintended_action`: no error says these. You pass them, `explain(error, { type })`, and the cause becomes `agent`. `kind`, `retry` and `hint` still describe the error alone.
+
+This is a best guess from the error. A `not_found` may be an item someone else deleted, a `forbidden` may be the model picking the wrong item, and `other` is `environment` only because nothing shows it is anyone's fault. An unknown tool is recognised from wording such as "unknown tool", "no such tool" or "Tool 'x' not found"; other wording, or an unquoted one-word name ("Tool search not found"), comes out as `wrong_argument`.
+
+## Reflect, then retry
+
+`ReflectGuard` is for `agent` failures. Make one for each thing the model is trying to do.
+
+```js
+const reflect = new ReflectGuard()
+
+// Before each call:
+const verdict = reflect.check(call) // { action: "run" | "refuse" | "stop", note? }
+// After a failed one:
+const next = reflect.failed(call, error) // { action: "reflect" | "stop", note }, or null
+```
+
+- `failed` returns `null` when the agent didn't cause the failure. Otherwise give the model `note`, which asks what it will change. It never quotes the error.
+- `check` refuses a call that already failed, unchanged (same tool and arguments, in any key order). It can't tell whether a change is a sensible one.
+- At most 2 retries after the first agent failure. `maxRetries` can lower that (0 or 1), and nothing raises it. Every call checked after that failure counts, refused or not, so the loop always ends.
+
 ## API
 
 - `classify(error): FailureKind`
-- `explain(error, { write }?): { kind, retry, report, hint }`
+- `explain(error, { write, type }?): { kind, retry, report, hint, cause, type }`
 - `retryable(error, { write }?): boolean`: true when retrying soon can help and is safe
 - `retryDelay(error, { write, attempt, maxAttempts, maxWaitMs }?): number | null`: ms to wait, or don't retry. Three tries and 20 s by default; a longer wait asked by the app gives `null`
 - `retryAfterMs(error): number | null`: the wait the app asked for
@@ -106,7 +141,8 @@ The `soon` in this table is for reads. With `{ write: true }`, `timeout`, `serve
 - `logFields(error): { kind, status }`: safe to log
 - `messageOf(error)`, `statusOf(error)`: read common error shapes
 - `new RepeatGuard({ refusalLimit, polls }?)`: `check(call)` before a call, `record(call, { ok, retry })` after it, with the same `call` object. Make one per turn
-- `KINDS`: the table above, to change hints or add your own wording
+- `new ReflectGuard({ maxRetries }?)`: `check(call)` and `failed(call, error, { type }?)`, see above
+- `KINDS`: the table of kinds, to change hints or add your own wording
 
 ## What it doesn't do
 

@@ -35,7 +35,7 @@ const FAILED =
   "You already made this exact call and it failed; the error above says why. Change the arguments or use another tool, or tell the person what went wrong."
 
 /** JSON with object keys sorted, so argument order doesn't make a new call. */
-function canonical(value: unknown): string {
+export function canonical(value: unknown): string {
   return JSON.stringify(value, (_key, inner: unknown) =>
     inner && typeof inner === "object" && !Array.isArray(inner)
       ? Object.fromEntries(Object.entries(inner).sort(([a], [b]) => (a < b ? -1 : 1)))

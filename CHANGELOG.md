@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `explain()` returns `cause` (`user`, `agent` or `environment`) and, for agent causes, `type`.
+- `ReflectGuard`: after an agent failure, asks what will change, refuses an unchanged retry and
+  stops after at most 2 retries.
+
 ## 0.2.0
 
 ### Added

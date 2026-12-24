@@ -7,6 +7,7 @@
  */
 
 export { RepeatGuard, type Call, type GuardOptions, type Verdict } from "./guard.ts"
+export { ReflectGuard, type Reflection, type ReflectOptions, type ReflectVerdict } from "./reflect.ts"
 
 export type FailureKind =
   | "not_connected"
@@ -411,13 +412,59 @@ export function mayHaveRun(error: unknown): boolean {
 const UNKNOWN_WRITE =
   "It's unknown whether this went through. Don't run it again: check with a read first, then tell the person what you found."
 
+/** Who has to change something: the person, the agent, or neither (an outage, a limit). */
+export type Cause = "user" | "agent" | "environment"
+
+/** What the agent got wrong. Only the first two can be read from an error. */
+export type AgentType = "wrong_tool" | "wrong_argument" | "partly_done" | "unintended_action"
+
+const CAUSES: Record<FailureKind, Cause> = {
+  not_connected: "user",
+  login: "user",
+  scope: "user",
+  plan: "user",
+  forbidden: "user",
+  bad_args: "agent",
+  bad_request: "agent",
+  not_found: "agent",
+  too_large: "agent",
+  quota: "environment",
+  rate_limit: "environment",
+  timeout: "environment",
+  server: "environment",
+  connection: "environment",
+  other: "environment",
+}
+
+// "unknown tool", "no such tool", "tool not found", "Tool 'x' not found". An unquoted name
+// needs a _ . : or - in it, so that "the tool file was not found" stays about the file.
+const WRONG_TOOL =
+  /(?:unknown|no such) tool\b|\btool (?:['"`][\w.:/-]+['"`] |\w*[_.:-][\w.:-]* )?(?:was )?(?:not found|does not exist)/i
+
+export type ExplainOptions = CallOptions & {
+  /** What you found the call did, which no error says. Makes the cause `agent`. */
+  type?: "partly_done" | "unintended_action"
+}
+
+export type Explanation = KindInfo & {
+  kind: FailureKind
+  cause: Cause
+  /** Set when the cause is `agent`, else null. */
+  type: AgentType | null
+}
+
 /**
- * The kind with what to do about it. Say `{ write: true }` for a call that changes
- * something: when it may have run, the answer is to check, never to retry.
+ * The kind with what to do about it, and who has to act. Say `{ write: true }` for a call
+ * that changes something: when it may have run, the answer is to check, never to retry.
  */
-export function explain(error: unknown, options: CallOptions = {}): KindInfo & { kind: FailureKind } {
+export function explain(error: unknown, options: ExplainOptions = {}): Explanation {
   const kind = classify(error)
-  const info = { kind, ...KINDS[kind] }
+  const cause = options.type ? "agent" : CAUSES[kind]
+  const type: AgentType | null =
+    cause !== "agent"
+      ? null
+      : (options.type ?? (WRONG_TOOL.test(messageOf(error)) ? "wrong_tool" : "wrong_argument"))
+  const info = { kind, ...KINDS[kind], cause, type }
   if (!options.write || info.retry !== "soon") return info
   if (mayHaveRun(error)) return { ...info, retry: "never", hint: UNKNOWN_WRITE }
   // A rate limit is only known to be refused before running when the answer was a 429.
