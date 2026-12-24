@@ -5,7 +5,7 @@
 const ANSWERED = "You already made this exact call and its result is above. Don't repeat it: answer from what you have, or ask for the missing piece differently.";
 const FAILED = "You already made this exact call and it failed; the error above says why. Change the arguments or use another tool, or tell the person what went wrong.";
 /** JSON with object keys sorted, so argument order doesn't make a new call. */
-function canonical(value) {
+export function canonical(value) {
     return JSON.stringify(value, (_key, inner) => inner && typeof inner === "object" && !Array.isArray(inner)
         ? Object.fromEntries(Object.entries(inner).sort(([a], [b]) => (a < b ? -1 : 1)))
         : inner);

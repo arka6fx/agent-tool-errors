@@ -6,6 +6,7 @@
  * name, an address, a subject line), so log the kind, never the message.
  */
 export { RepeatGuard, type Call, type GuardOptions, type Verdict } from "./guard.ts";
+export { ReflectGuard, type Reflection, type ReflectOptions, type ReflectVerdict } from "./reflect.ts";
 export type FailureKind = "not_connected" | "login" | "scope" | "quota" | "plan" | "rate_limit" | "too_large" | "bad_args" | "not_found" | "forbidden" | "bad_request" | "timeout" | "server" | "connection" | "other";
 /** When trying the same call again can work. */
 export type Retry = "never" | "soon" | "tomorrow";
@@ -54,13 +55,25 @@ export type CallOptions = {
  * connection) or the app failing part way (a 5xx). Check before repeating a write.
  */
 export declare function mayHaveRun(error: unknown): boolean;
-/**
- * The kind with what to do about it. Say `{ write: true }` for a call that changes
- * something: when it may have run, the answer is to check, never to retry.
- */
-export declare function explain(error: unknown, options?: CallOptions): KindInfo & {
-    kind: FailureKind;
+/** Who has to change something: the person, the agent, or neither (an outage, a limit). */
+export type Cause = "user" | "agent" | "environment";
+/** What the agent got wrong. Only the first two can be read from an error. */
+export type AgentType = "wrong_tool" | "wrong_argument" | "partly_done" | "unintended_action";
+export type ExplainOptions = CallOptions & {
+    /** What you found the call did, which no error says. Makes the cause `agent`. */
+    type?: "partly_done" | "unintended_action";
 };
+export type Explanation = KindInfo & {
+    kind: FailureKind;
+    cause: Cause;
+    /** Set when the cause is `agent`, else null. */
+    type: AgentType | null;
+};
+/**
+ * The kind with what to do about it, and who has to act. Say `{ write: true }` for a call
+ * that changes something: when it may have run, the answer is to check, never to retry.
+ */
+export declare function explain(error: unknown, options?: ExplainOptions): Explanation;
 /** Whether retrying the same call soon can help, and is safe. */
 export declare function retryable(error: unknown, options?: CallOptions): boolean;
 export type RetryOptions = CallOptions & {

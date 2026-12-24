@@ -25,6 +25,8 @@ export type GuardOptions = {
     /** Extra runs allowed for a `poll` call. Default 4. */
     polls?: number;
 };
+/** JSON with object keys sorted, so argument order doesn't make a new call. */
+export declare function canonical(value: unknown): string;
 export declare class RepeatGuard {
     #private;
     constructor(options?: GuardOptions);
